@@ -103,7 +103,7 @@ fi
 # Step 2: Parse remaining command-line arguments
 while [[ "$#" -gt 1 ]]; do
     case "$1" in
-        --debug) echo "debug is on." && DEBUG="TRUE";shift 1;;
+        --debug) DEBUG="TRUE";shift 1;;
         --project-name) PROJECT_NAME="$2"; shift 2;;
         --ram) RAM="$2"; shift 2;;
         --cpus) CPUS="$2"; shift 2;;
@@ -128,6 +128,7 @@ TAP=${TAP:-$DEFAULT_TAP}
 VM_NAME="${PROJECT_NAME:-${DEFAULT_PROJECT_NAME}}_vm"
 PID_FILE="/tmp/${VM_NAME}.pid"
 SOCKET="/tmp/${VM_NAME}_monitor.sock"
+SERIAL_SOCKET="/tmp/${VM_NAME}_serial.sock"
 
 
 # String var for additional disks to add if they are present
@@ -151,19 +152,33 @@ generate_port_mappings "$HOSTPORTS"
 #  -device e1000,netdev=net1 \
 #  -netdev tap,id=net1,ifname=$TAP,script=no,downscript=no  \
 
+# Serial console on a dedicated Unix socket, separate from the monitor.
 QEMU_ARGS=(
     qemu-system-x86_64
     -monitor "unix:${SOCKET},server,nowait"
     -display none
     -m "${RAM}"
-    -enable-kvm
-    -cpu host
     -smp "cpus=${CPUS}"
     -hda "${VM_DIR}${PROJECT_NAME}_snapshot.qcow2"
     "${ADD_DISKS[@]}"
     -device e1000,netdev=net0
     -netdev "user,id=net0,${HOSTFWD_ARGS}"
+    -chardev "socket,id=con0,path=${SERIAL_SOCKET},server=on,wait=off"
+    -serial chardev:con0
 )
+
+# KVM is optional: use it only if /dev/kvm is a readable and writable
+# device, otherwise fall back to software CPU emulation.
+USE_KVM="true"
+if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    USE_KVM="false"
+fi
+if [ "$USE_KVM" = "true" ]; then
+    QEMU_ARGS+=(-enable-kvm -cpu host)
+else
+    QEMU_ARGS+=(-cpu qemu64)
+    echo "KVM not accessible, using software CPU emulation"
+fi
 
 
 is_running() {
@@ -183,7 +198,7 @@ start_vm() {
         else
             echo "Stale PID file found. VM is not running, but PID file exists."
             echo "Cleaning up stale PID file and socket."
-            rm -f "$PID_FILE" "$SOCKET"
+            rm -f "$PID_FILE" "$SOCKET" "$SERIAL_SOCKET"
         fi
     fi
     #check_bridge  # commented as bridge is not needed
@@ -191,19 +206,19 @@ start_vm() {
     if [ "$DEBUG" = "TRUE" ]; then
         printf "%q \n" "${QEMU_ARGS[@]}"
     fi
-    "${QEMU_ARGS[@]}" > /dev/null 2>&1 &
+    "${QEMU_ARGS[@]}" &
     QEMU_PID=$!
     echo "Waiting VM to start..."
-    sleep 2
+    sleep 3
     #wait $QEMU_PID
     if [ ! -S "$SOCKET" ]; then
         echo "Failed start VM"
-        echo "$QEMU_CMD"
+        echo "$QEMU_PID"
         exit 1
     fi
 
     echo "pid file: $PID_FILE"
-    echo $! > "$PID_FILE"
+    echo "$QEMU_PID" > "$PID_FILE"
     echo "VM started with PID $(cat "$PID_FILE")"
 }
 
@@ -220,7 +235,7 @@ stop_vm() {
         done
         echo""
         echo "VM has been shutdown"
-        rm -f "$PID_FILE" "$SOCKET"
+        rm -f "$PID_FILE" "$SOCKET" "$SERIAL_SOCKET"
         echo "PID file and socket removed"
     else
         echo "VM is not running"
@@ -293,7 +308,7 @@ system_reset() {
         fi
 }
 
-case "$1" in
+case "${@:-}" in
     snapshot) make_snapshot "${VM_DIR}${PROJECT_NAME}.qcow2" ;;
     start) start_vm ;;
     stop) stop_vm ;;
@@ -301,5 +316,5 @@ case "$1" in
     reset) system_reset ;;
     check-bridge) check_bridge ;;
     netinfo) get_net_info ;;
-    *) echo "Usage: $0 {start|stop|status|reset|check-bridge|reset|netinfo}" ;;
+    *) echo "Usage: $0 {start|stop|status|reset|check-bridge|netinfo}" ;;
 esac
