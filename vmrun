@@ -8,52 +8,72 @@ DEFAULT_VM_DIR="./vm/"
 DEFAULT_BRIDGE_NAME="br0"
 DEFAULT_INTERFACE="eth1"
 DEFAULT_TAP="tap0"
-YQ=./yq
+DEBUG="TRUE"
+YQ=$(command -v yq)
 
+#VM_NAME="${PROJECT_NAME:-${DEFAULT_PROJECT_NAME}}_vm"
+#PID_FILE="/tmp/${VM_NAME}.pid"
+#SOCKET="/tmp/${VM_NAME}_monitor.sock"
 
-VM_NAME="${PROJECT_NAME:-${DEFAULT_PROJECT_NAME}}_vm"
-PID_FILE="/tmp/${VM_NAME}.pid"
-SOCKET="/tmp/${VM_NAME}_monitor.sock"
+make_snapshot() {
+    local origin snapshot origin_dir origin_base
 
-#source ./utils/parse_yaml.sh
+    origin="$1"
+    if [ ! -f "$origin" ]; then
+        echo "Origin $origin was not found" >&2
+        return 1
+    fi
 
-# load parameters from yml config
-# Load configuration using $YQ
+    origin_dir=$(dirname "$origin")
+    origin_base=$(basename "$origin")
+    snapshot="${origin_dir}/${origin_base%.*}_snapshot.${origin_base##*.}"
+
+    if [ -e "$snapshot" ]; then
+        echo "Snapshot already exists: $snapshot" >&2
+        return 1
+    fi
+
+    if ! qemu-img create -f qcow2 -b "$origin_base" -F qcow2 "$snapshot"; then
+        echo "Failure to create snapshot $snapshot" >&2
+        return 1
+    fi
+
+    echo "Created:  $snapshot"
+    echo "Backing:  $origin"
+}
+
 load_config() {
     local config_file="$1"
- 
+
     if [[ -f "$config_file" ]]; then
         echo "Loading configuration from $config_file..."
-        
-        PROJECT_NAME=$($YQ e '.project_name' "$config_file")
-        RAM=$($YQ e '.ram' "$config_file")
-        CPUS=$($YQ e '.cpus' "$config_file")
-        VM_DIR=$($YQ e '.vm_dir' "$config_file")
-        BRIDGE_NAME=$($YQ e '.bridge_name' "$config_file")
-        INTERFACE=$($YQ e '.interface' "$config_file")
-        TAP=$($YQ e '.tapinterface' "$config_file")
+
+        PROJECT_NAME=$($YQ -e '.project_name' "$config_file")
+        RAM=$($YQ e '.resources.ram' "$config_file")
+        CPUS=$($YQ e '.resources.cpus' "$config_file")
+        VM_DIR=$($YQ e '.vm.directory' "$config_file")
+        BRIDGE_NAME=$($YQ e '.vm.bridge_name' "$config_file")
+        INTERFACE=$($YQ e '.vm.interface' "$config_file")
+        TAP=$($YQ e '.vm.tap_interface' "$config_file")
         # Reading hostports array
-        HOSTPORTS=$($YQ '.hostports[] | .host + ":" + .vm' "$config_file")
+        HOSTPORTS=($($YQ -e -r -o=json '.services[] | .host_port + ":" + .vm_port ' "$config_file"))
     else
         echo "Config file not found: $config_file"
         HOSTPORTS=$(printf "%s\n" "${DEFAULT_PORTS[@]}")
     fi
 }
 
-# Function to generate port forwarding arguments
-generate_port_mappings() {
+generate_port_mappings(){
     local mappings=""
-    while IFS= read -r line; do
-        # Split the line into host and vm parts
-        host_port=$(echo "$line" | cut -d':' -f1)
-        vm_port=$(echo "$line" | cut -d':' -f2)
-        mappings+="hostfwd=tcp::${host_port}-:${vm_port},"
-    done <<< "$HOSTPORTS"
-    # Remove the trailing comma
+    for port_pair in "${HOSTPORTS[@]}"; do
+        host=${port_pair%%:*}
+        vm=${port_pair##*:}
+        mappings+="hostfwd=tcp::$host-:$vm,"
+    done
     HOSTFWD_ARGS="${mappings%,}"
 }
 
-# Step 1: Check for the config file argument 
+# Step 1: Check for the config file argument
 CONFIG_FILE=""
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -62,19 +82,19 @@ while [[ "$#" -gt 0 ]]; do
             shift 2
             ;;
         *)
-            break # Continue to other parameters 
+            break
             ;;
     esac
 done
 
-# If no config file was passed, look for default config 
+# If no config file was passed, look for default config
 if [[ -z "$CONFIG_FILE" ]]; then
     SCRIPT_NAME=$(basename "$0" .sh)
     CONFIG_FILE="${SCRIPT_NAME}_config.yml"
 fi
 
-# Load config 
-if declare -F parse_yaml > /dev/null; then
+# Load config
+if  [ -n "$YQ" ] ; then
     load_config "$CONFIG_FILE"
 else
     echo "parse_yaml function is not defined. Skip reading config."
@@ -83,6 +103,7 @@ fi
 # Step 2: Parse remaining command-line arguments
 while [[ "$#" -gt 1 ]]; do
     case "$1" in
+        --debug) echo "debug is on." && DEBUG="TRUE";shift 1;;
         --project-name) PROJECT_NAME="$2"; shift 2;;
         --ram) RAM="$2"; shift 2;;
         --cpus) CPUS="$2"; shift 2;;
@@ -90,7 +111,7 @@ while [[ "$#" -gt 1 ]]; do
         --bridge-name) BRIDGE_NAME="$2"; shift 2;;
         --interface) INTERFACE="$2"; shift 2;;
         --tap) TAP="$2"; shift 2;;
-        #*) echo "Unknown parameter: $1"; exit 1;;
+        *) echo "Unknown parameter: $1"; exit 1;;
     esac
 done
 
@@ -98,11 +119,15 @@ done
 PROJECT_NAME=${PROJECT_NAME:-$DEFAULT_PROJECT_NAME}
 RAM=${RAM:-$DEFAULT_RAM}
 CPUS=${CPUS:-$DEFAULT_CPUS}
-HOSTPORT=${HOSTPORT:-$DEFAULT_PORTS}
+HOSTPORTS=${HOSTPORTS[@]:-$DEFAULT_PORTS}
 VM_DIR=${VM_DIR:-$DEFAULT_VM_DIR}
 BRIDGE_NAME=${BRIDGE_NAME:-$DEFAULT_BRIDGE_NAME}
 INTERFACE=${INTERFACE:-$DEFAULT_INTERFACE}
 TAP=${TAP:-$DEFAULT_TAP}
+
+VM_NAME="${PROJECT_NAME:-${DEFAULT_PROJECT_NAME}}_vm"
+PID_FILE="/tmp/${VM_NAME}.pid"
+SOCKET="/tmp/${VM_NAME}_monitor.sock"
 
 
 # String var for additional disks to add if they are present
@@ -111,39 +136,41 @@ ADD_DISKS=""
 generate_additional_disks() {
     local snapshot_file="${VM_DIR}${PROJECT_NAME}_snapshot.qcow2"
     local base_file="${VM_DIR}${PROJECT_NAME}.qcow2"
-    local files=()
+    ADD_DISKS=()
     shopt -s nullglob
     for file in "${VM_DIR}"*.qcow2; do
-        if [[ "$file" != "$snapshot_file" && "$file" != "$base_file" ]]; then
-            files+=("$file")
-        fi
+        [[ "$file" == "$snapshot_file" || "$file" == "$base_file" ]] && continue
+        ADD_DISKS+=(-drive "file=${file},if=virtio,cache=none")
     done
     shopt -u nullglob
-
-    if [ ${#files[@]} -gt 0 ]; then
-        for file in "${files[@]}"; do
-            ADD_DISKS+=" -drive file=${file},if=virtio,cache=none"
-        done
-    fi
 }
+
 generate_additional_disks
 generate_port_mappings "$HOSTPORTS"
 
 #  -device e1000,netdev=net1 \
 #  -netdev tap,id=net1,ifname=$TAP,script=no,downscript=no  \
 
-QEMU_CMD="qemu-system-x86_64 \
-  -monitor unix:${SOCKET},server,nowait \
-  -display none \
-  -m ${RAM} \
-  -enable-kvm \
-  -cpu host \
-  -smp cpus=${CPUS} \
-  -hda ${VM_DIR}${PROJECT_NAME}_snapshot.qcow2 \
-  $ADD_DISKS
-  -device e1000,netdev=net0 \
-  -netdev user,id=net0,${HOSTFWD_ARGS} \
-  -cdrom ./cloud-init/cloud-init.iso"
+QEMU_ARGS=(
+    qemu-system-x86_64
+    -monitor "unix:${SOCKET},server,nowait"
+    -display none
+    -m "${RAM}"
+    -enable-kvm
+    -cpu host
+    -smp "cpus=${CPUS}"
+    -hda "${VM_DIR}${PROJECT_NAME}_snapshot.qcow2"
+    "${ADD_DISKS[@]}"
+    -device e1000,netdev=net0
+    -netdev "user,id=net0,${HOSTFWD_ARGS}"
+)
+
+
+is_running() {
+    [ -f "$PID_FILE" ] || return 1
+    local pid; pid=$(cat "$PID_FILE")
+    [ "$(ps -p "$pid" -o comm= 2>/dev/null)" = "qemu-system-x86" ]
+}
 
 start_vm() {
     # Check if the PID file exists
@@ -151,17 +178,20 @@ start_vm() {
         VM_PID=$(cat "$PID_FILE")
         # Check if the process is actually running
         if ps -p "$VM_PID" > /dev/null 2>&1; then
-            echo "VM is already running with PID $VM_PID."
-            return 0 
+            echo "VM is already running with PID $VM_PID"
+            return 0
         else
             echo "Stale PID file found. VM is not running, but PID file exists."
             echo "Cleaning up stale PID file and socket."
-            rm -f "$PID_FILE" "$SOCKET" 
+            rm -f "$PID_FILE" "$SOCKET"
         fi
     fi
     #check_bridge  # commented as bridge is not needed
     echo "Starting VM..."
-    $QEMU_CMD > /dev/null 2>&1 &
+    if [ "$DEBUG" = "TRUE" ]; then
+        printf "%q \n" "${QEMU_ARGS[@]}"
+    fi
+    "${QEMU_ARGS[@]}" > /dev/null 2>&1 &
     QEMU_PID=$!
     echo "Waiting VM to start..."
     sleep 2
@@ -171,96 +201,100 @@ start_vm() {
         echo "$QEMU_CMD"
         exit 1
     fi
+
+    echo "pid file: $PID_FILE"
     echo $! > "$PID_FILE"
-    echo "VM started with PID $(cat "$PID_FILE")."
+    echo "VM started with PID $(cat "$PID_FILE")"
 }
 
 stop_vm() {
-    if [ -f "$PID_FILE" ]; then
+    if is_running ; then
         VM_PID=$(cat "$PID_FILE")
         echo "Stopping VM (PID: $VM_PID)..."
-        echo "system_powerdown" | socat - UNIX-CONNECT:${SOCKET}
+        echo "system_powerdown" | socat -t1 - UNIX-CONNECT:"${SOCKET}"
+        echo "quit" | socat -t1 - UNIX-CONNECT:"${SOCKET}"
         echo -n "Waiting for VM to shut down..."
         while kill -0 "$VM_PID" > /dev/null 2>&1; do
             echo -n "."
             sleep 1
         done
         echo""
-        echo "VM has shutdown."
+        echo "VM has been shutdown"
         rm -f "$PID_FILE" "$SOCKET"
         echo "PID file and socket removed"
     else
-        echo "VM is not running."
+        echo "VM is not running"
     fi
 }
 
 check_bridge() {
     # Check if bridge already exists
     if ip link show "$BRIDGE_NAME" &> /dev/null; then
-        echo "Bridge $BRIDGE_NAME exists."
+        echo "Bridge $BRIDGE_NAME exists"
     else
         # Create the bridge if it doesn't exist
         echo "Creating bridge $BRIDGE_NAME..."
         ip link add name "$BRIDGE_NAME" type bridge
-        if [ $? -ne 0 ]; then 
-            echo "The bridge $BRIDGE_NAME cannot be created."
+        if [ $? -ne 0 ]; then
+            echo "The bridge $BRIDGE_NAME cannot be created"
             exit 1
         fi
         ip link set dev "$BRIDGE_NAME" up
-        echo "Bridge $BRIDGE_NAME created."
+        echo "Bridge $BRIDGE_NAME created"
     fi
-    
+
     # Check if physical interface is part of the bridge
     if ! ip link show master "$BRIDGE_NAME" | grep -q "$INTERFACE"; then
         echo "Adding interface $INTERFACE to bridge $BRIDGE_NAME..."
         ip link set "$INTERFACE" master "$BRIDGE_NAME"
-        if [ $? -ne 0 ]; then 
-            echo "Failed to add $INTERFACE to bridge $BRIDGE_NAME."
+        if [ $? -ne 0 ]; then
+            echo "Failed to add $INTERFACE to bridge $BRIDGE_NAME"
             exit 1
         fi
     else
-        echo "Interface $INTERFACE is already part of the bridge $BRIDGE_NAME."
+        echo "Interface $INTERFACE is already part of the bridge $BRIDGE_NAME"
     fi
     ip tuntap add dev $TAP mode tap
-    ip link set $TAP master "$BRIDGE_NAME" 
+    ip link set $TAP master "$BRIDGE_NAME"
     ip link set up dev $TAP
     dhclient "$BRIDGE_NAME"
 }
 
 get_status() {
-	if [ -f "$PID_FILE" ]; then
-		echo -n "$VM_NAME status: "
-        if [ -f "${SOCKET}" ]; then \
-		    echo "info status" | socat - UNIX-CONNECT:${SOCKET} | awk -F: '/VM status/ {gsub(/ /, "", $2); print $2}' ; \
-		    echo "PID: $(cat "$PID_FILE")"; \
-        else \
-             echo "not found" ; \
-             echo "Stale "$PID_FILE" found.";\
+        if [ -f "$PID_FILE" ]; then
+                echo -n "$VM_NAME status: "
+        if [ -S "${SOCKET}" ]; then
+                    echo "info status" | socat - UNIX-CONNECT:${SOCKET} | awk -F: '/VM status/ {gsub(/ /, "", $2); print $2}'
+                    echo "PID: $(cat "$PID_FILE")"
+        else
+             echo "not found"
+             echo "Stale "$PID_FILE" found."
         fi
-	else
-		echo "$VM_NAME not found."
-	fi
+        else
+                echo "$VM_NAME not found."
+        fi
 }
 
 get_net_info() {
-	if [ -f "$PID_FILE" ]; then
-		echo -n "$VM_NAME network info: "
-		echo "info usernet" | socat - UNIX-CONNECT:${SOCKET}
-	else
-		echo "$VM_NAME is not running."
-	fi
+        if [ -f "$PID_FILE" ]; then
+                echo -n "$VM_NAME network info: "
+                echo "info usernet" | socat - UNIX-CONNECT:${SOCKET}
+        else
+                echo "$VM_NAME is not running"
+        fi
 }
 
 system_reset() {
-	if [ -f "$PID_FILE" ]; then
-		echo "Resetting $VM_NAME..."
-		echo "system_reset" | socat - UNIX-CONNECT:${SOCKET}
-	else
-		echo "$VM_NAME is not running."
-	fi
+        if [ -f "$PID_FILE" ]; then
+                echo "Resetting $VM_NAME..."
+                echo "system_reset" | socat - UNIX-CONNECT:${SOCKET}
+        else
+                echo "$VM_NAME is not running"
+        fi
 }
 
 case "$1" in
+    snapshot) make_snapshot "${VM_DIR}${PROJECT_NAME}.qcow2" ;;
     start) start_vm ;;
     stop) stop_vm ;;
     status) get_status ;;
