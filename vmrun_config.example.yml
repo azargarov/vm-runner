@@ -1,0 +1,18 @@
+# Example configuration for ./vmrun --config vmrun_config.example.yml
+project_name: "prj"
+
+resources:
+  ram: "4G"
+  cpus: 2
+
+vm:
+  # Keep the trailing slash: vmrun appends disk image names directly.
+  directory: "./vm/"
+  bridge_name: "br0"
+  interface: "eth0"
+  tap_interface: "tap0"
+
+services:
+  - name: ssh
+    host_port: "8022"
+    vm_port: "22"

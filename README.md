@@ -1,107 +1,76 @@
+# vm-runner
 
-# VM Management Script
+`vmrun` is a Bash command-line tool for starting and managing a QEMU virtual machine. It reads YAML configuration with Mike Farah's `yq` v4 and uses QEMU's Unix monitor socket for VM controls.
 
-This script provides a lightweight command-line interface to configure, start, stop, and monitor a virtual machine (VM) environment. It uses QEMU for virtualization and relies on `yq` to parse YAML configuration files, allowing flexible configuration.
+## Requirements
 
-## Prerequisites
-Ensure you have the following installed:
+- Bash
+- Mike Farah `yq` v4
+- `qemu-system-x86_64` and `qemu-img`
+- `socat` (for stop, status, reset, and network information commands)
+- KVM support enabled on the host
 
-- **yq**: For parsing YAML configuration files.
-- **qemu-system-x86_64**: QEMU for VM creation and management.
-- **socat**: For interacting with the VM's monitor interface.
-
-### Dependencies Installation
-
-#### Ubuntu:
-```bash
-sudo apt update
-sudo apt install yq qemu-system-x86 socat
-```
-
-#### Fedora:
-```bash
-sudo dnf install yq qemu-system-x86 socat
-```
+Install the packages for your Linux distribution. Make sure the `yq` executable is Mike Farah's version 4; other programs named `yq` may not support the commands used here.
 
 ## Configuration
 
-Configuration options are available via a YAML file (default `<script_name>_config.yml`) located in the root directory. Customize this file with necessary variables for VM setup.
+The script looks for `vmrun_config.yml` in the current directory by default. You can instead provide a config path with `--config` (or `-c`). The example file [vmrun_config.example.yml](vmrun_config.example.yml) shows the supported structure:
 
-### Key Configuration Options in `config.yml`
-
-- **project_name**: The name of the project, used for naming the VM and the PID file. It refers to another project, e.g., k3s-cluster-lab https://github.com/Andrej220/k3s-cluster-lab.git, and determines the names of hard disk images. The script will look for primary disk images as `${VM_DIR}${PROJECT_NAME}_snapshot.qcow2`; any other `.qcow2` images in this directory will be added as additional disks.
-- **ram**: RAM allocated to the VM (e.g., `4G`).
-- **cpus**: Number of CPUs assigned to the VM.
-- **vm_dir**: Directory where VM images are stored.
-- **bridge_name**: Bridge name for network bridging.
-- **interface**: Network interface for the bridge.
-- **tapinterface**: TAP device to use for the bridge.
-- **hostports**: Array of port mappings in `host:vm` format for port forwarding.
-
-Example `config.yml`:
 ```yaml
-project_name: "my_project"
-ram: "8G"
-cpus: 4
-vm_dir: "./vm/"
-bridge_name: "br0"
-interface: "eth1"
-tapinterface: "tap0"
-hostports:
-  - host: "8022"
-    vm: "22"
-  - host: "9090"
-    vm: "9090"
+project_name: "k3"
+
+resources:
+  ram: "4G"
+  cpus: 2
+
+vm:
+  directory: "./vm/"
+  bridge_name: "br0"
+  interface: "eth0"
+  tap_interface: "tap0"
+
+services:
+  - name: ssh
+    host_port: "8022"
+    vm_port: "22"
+  - name: api
+    host_port: "9090"
+    vm_port: "9090"
 ```
 
-### Command-Line Arguments
+`project_name` determines the VM name and disk image names. The main disk used to start the VM is `<vm.directory><project_name>_snapshot.qcow2`; `snapshot` creates that overlay from `<vm.directory><project_name>.qcow2`. Other `.qcow2` files in the VM directory are attached as additional disks. Keep the trailing slash on `vm.directory`, because the script appends filenames directly.
 
-The script allows command-line arguments to override `config.yml` values, with priority from command-line arguments > config file > defaults.
+Each `services` entry maps a host TCP port to a VM TCP port. The sample forwards host port `8022` to VM port `22`, so connect with `ssh -p 8022 user@localhost` (replace `user` with an account on the VM).
 
-- `--project-name`: Overrides the `project_name` in the config.
-- `--ram`: Overrides the RAM setting.
-- `--cpus`: Overrides the CPU setting.
-- `--vm-dir`: Overrides the VM directory.
-- `--bridge-name`: Overrides the bridge name.
-- `--interface`: Overrides the network interface.
-- `--tap`: Overrides the TAP device.
+The current QEMU command uses user-mode networking and these port forwards. The bridge and TAP settings are read from the configuration, but normal VM startup does not set up a bridge.
 
 ## Usage
 
-Ensure the script has execute permissions:
+Pass configuration options before the command:
+
 ```bash
-chmod +x <script_name>.sh
+./vmrun --config vmrun_config.example.yml start
+./vmrun --config vmrun_config.example.yml --ram 8G start
 ```
 
-### Commands
+Available commands:
 
-- `start`: Starts the VM. If an existing VM instance is running, it will skip reinitializing it.
-- `stop`: Stops the VM gracefully, using QEMU monitor commands.
-- `status`: Checks and displays the current VM status.
-- `reset`: Performs a soft reset on the VM.
-- `check-bridge`: Sets up the specified network bridge if it doesn't exist.
-- `netinfo`: Retrieves network information from the VM.
+- `snapshot`: Create the main disk's qcow2 overlay from the base image.
+- `start`: Start the VM.
+- `stop`: Send shutdown and quit commands through the QEMU monitor.
+- `status`: Show the VM status from the monitor.
+- `reset`: Reset the VM.
+- `netinfo`: Show QEMU user-network information.
+- `check-bridge`: Create/configure the bridge and TAP device described by the config. This requires network administration privileges and is not needed for user-mode networking.
 
-Example:
+The supported command-line overrides are `--project-name`, `--ram`, `--cpus`, `--vm-dir`, `--bridge-name`, `--interface`, and `--tap`.
+
+## Disk setup
+
+For the example config, put a base disk at `./vm/k3.qcow2`, then create its snapshot overlay:
+
 ```bash
-./<script_name>.sh start --project-name "my_project" --ram "8G" --cpus 4
-./<script_name>.sh stop      # Stop the VM
-./<script_name>.sh status    # Display the VM's status
-./<script_name>.sh reset     # Reset the VM
-./<script_name>.sh check-bridge # Set up or verify the network bridge
-./<script_name>.sh netinfo   # Show VM network info
+./vmrun --config vmrun_config.example.yml snapshot
 ```
 
-### Port Forwarding Example
-
-For example, to access the VM via SSH using port forwarding:
-```bash
-ssh -p 8022 user@localhost  # Access the VM via SSH on forwarded port 8022
-```
-
-## Troubleshooting
-
-1. **Permissions for TAP Devices**: If you encounter permissions issues when creating a TAP device, try running the script with `sudo`.
-2. **QEMU Startup Issues**: If QEMU fails to start, verify the paths to disk images and ensure necessary files are in the `vm_dir` directory.
-
----
+This creates `./vm/k3_snapshot.qcow2`, which `start` uses as the main disk. The VM directory and base image must already exist.
